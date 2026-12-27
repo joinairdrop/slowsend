@@ -1,0 +1,225 @@
+// SlowSend — a cooling-off vault against address-poisoning scams.
+//
+// Address poisoning works because a lookalike address lands in your history
+// and one hurried paste sends real money to a stranger. SlowSend makes the
+// hurry impossible on-chain:
+//   1. A new payee is registered, but cannot receive anything yet.
+//   2. A cooling-off period (in slots, chosen by the owner) must pass.
+//   3. The owner must explicitly confirm the payee in a second step.
+//   4. Every payee has a per-send cap and a lifetime cap.
+//   5. Flagging a payee blocks sends instantly and revokes trust, so
+//      unflagging alone never re-enables payment — re-confirmation after a
+//      fresh cooling-off check is required.
+//
+// Funds sit in a per-owner PDA vault. The owner can always withdraw back to
+// themselves; guarded_send is the only path that pays a third party.
+
+program SlowSend {
+    account Vault {
+        owner: Address,
+        cooldown_slots: u64,
+        deposited: u64,
+        sent_total: u64,
+        contact_count: u64
+    }
+
+    account Contact {
+        owner: Address,
+        recipient: Address,
+        per_send_cap: u64,
+        total_cap: u64,
+        sent_total: u64,
+        added_slot: u64,
+        confirmed_slot: u64,
+        trusted: bool,
+        flagged: bool
+    }
+
+    error SlowSendError {
+        InvalidCooldown,
+        InvalidAmount,
+        InvalidCap,
+        SelfContact,
+        CoolingOff,
+        NotTrusted,
+        Flagged,
+        CapExceeded,
+        RecipientMismatch,
+        InsufficientVault
+    }
+
+    event VaultCreated {
+        owner: Address,
+        cooldown_slots: u64
+    }
+    event ContactAdded {
+        owner: Address,
+        recipient: Address,
+        ready_slot: u64
+    }
+    event ContactConfirmed {
+        owner: Address,
+        recipient: Address
+    }
+    event ContactFlagged {
+        owner: Address,
+        recipient: Address,
+        flagged: bool
+    }
+    event GuardedSend {
+        owner: Address,
+        recipient: Address,
+        amount: u64,
+        contact_sent_total: u64
+    }
+
+    // Pure helper with a source contract: Qora checks the arithmetic and the
+    // stated postcondition instead of trusting the caller.
+    function fits_within_cap(sent: u64, amount: u64, cap: u64) -> bool
+        requires sent <= MAX_U64 - amount
+        ensures result == (sent + amount <= cap)
+    {
+        return sent + amount <= cap;
+    }
+
+    instruction init_vault(
+        owner: Mut<Signer>,
+        vault: Init<PDA<Vault>>[payer: owner, seeds: ["vault", owner.key]],
+        system: SystemProgram,
+        cooldown_slots: u64
+    ) {
+        require(cooldown_slots >= 1 && cooldown_slots <= 216000, SlowSendError::InvalidCooldown);
+        vault.owner = owner.key;
+        vault.cooldown_slots = cooldown_slots;
+        vault.deposited = 0;
+        vault.sent_total = 0;
+        vault.contact_count = 0;
+        emit VaultCreated {
+            owner: owner.key,
+            cooldown_slots: cooldown_slots
+        };
+    }
+
+    instruction deposit(
+        owner: Mut<Signer>,
+        vault: Mut<PDA<Vault>>[seeds: ["vault", owner.key], has_one: owner],
+        system: SystemProgram,
+        amount: u64
+    ) {
+        require(amount > 0, SlowSendError::InvalidAmount);
+        vault.deposited = vault.deposited + amount;
+        system_transfer(owner, vault, amount, system);
+    }
+
+    instruction add_contact(
+        owner: Mut<Signer>,
+        vault: Mut<PDA<Vault>>[seeds: ["vault", owner.key], has_one: owner],
+        recipient: Recipient,
+        contact: Init<PDA<Contact>>[payer: owner, seeds: ["contact", owner.key, recipient.key]],
+        system: SystemProgram,
+        per_send_cap: u64,
+        total_cap: u64
+    ) {
+        require(recipient.key != owner.key, SlowSendError::SelfContact);
+        require(per_send_cap > 0 && total_cap >= per_send_cap, SlowSendError::InvalidCap);
+        contact.owner = owner.key;
+        contact.recipient = recipient.key;
+        contact.per_send_cap = per_send_cap;
+        contact.total_cap = total_cap;
+        contact.sent_total = 0;
+        contact.added_slot = slot();
+        contact.confirmed_slot = 0;
+        contact.trusted = false;
+        contact.flagged = false;
+        vault.contact_count = vault.contact_count + 1;
+        emit ContactAdded {
+            owner: owner.key,
+            recipient: recipient.key,
+            ready_slot: contact.added_slot + vault.cooldown_slots
+        };
+    }
+
+    // Second step, only after the cooling-off period has fully elapsed.
+    instruction confirm_contact(
+        owner: Signer,
+        vault: PDA<Vault>[seeds: ["vault", owner.key], has_one: owner],
+        recipient: Recipient,
+        contact: Mut<PDA<Contact>>[seeds: ["contact", owner.key, recipient.key], has_one: owner]
+    ) {
+        require(contact.recipient == recipient.key, SlowSendError::RecipientMismatch);
+        require(!contact.flagged, SlowSendError::Flagged);
+        require(slot() >= contact.added_slot + vault.cooldown_slots, SlowSendError::CoolingOff);
+        contact.trusted = true;
+        contact.confirmed_slot = slot();
+        emit ContactConfirmed {
+            owner: owner.key,
+            recipient: recipient.key
+        };
+    }
+
+    // Emergency brake. Flagging also revokes trust, so clearing the flag is
+    // never enough to resume payments on its own.
+    instruction set_flagged(
+        owner: Signer,
+        recipient: Recipient,
+        contact: Mut<PDA<Contact>>[seeds: ["contact", owner.key, recipient.key], has_one: owner],
+        flagged: bool
+    ) {
+        require(contact.recipient == recipient.key, SlowSendError::RecipientMismatch);
+        contact.flagged = flagged;
+        if (flagged) {
+            contact.trusted = false;
+            contact.confirmed_slot = 0;
+            // Restart the cooling-off clock: re-trusting this payee later
+            // must wait the full period again, not just clear the flag.
+            contact.added_slot = slot();
+        }
+        emit ContactFlagged {
+            owner: owner.key,
+            recipient: recipient.key,
+            flagged: flagged
+        };
+    }
+
+    // The only third-party payment path. Every guard must pass, in order:
+    // right recipient, not flagged, confirmed after cooling-off, inside both
+    // caps, and covered by the vault balance.
+    instruction guarded_send(
+        owner: Signer,
+        vault: Mut<PDA<Vault>>[seeds: ["vault", owner.key], has_one: owner],
+        recipient: Mut<Recipient>,
+        contact: Mut<PDA<Contact>>[seeds: ["contact", owner.key, recipient.key], has_one: owner],
+        amount: u64
+    ) {
+        require(amount > 0, SlowSendError::InvalidAmount);
+        require(contact.recipient == recipient.key, SlowSendError::RecipientMismatch);
+        require(!contact.flagged, SlowSendError::Flagged);
+        require(contact.trusted, SlowSendError::NotTrusted);
+        require(slot() >= contact.added_slot + vault.cooldown_slots, SlowSendError::CoolingOff);
+        require(amount <= contact.per_send_cap, SlowSendError::CapExceeded);
+        require(fits_within_cap(contact.sent_total, amount, contact.total_cap), SlowSendError::CapExceeded);
+        require(amount <= vault.deposited - vault.sent_total, SlowSendError::InsufficientVault);
+        contact.sent_total = contact.sent_total + amount;
+        vault.sent_total = vault.sent_total + amount;
+        transfer_lamports(vault, recipient, amount);
+        emit GuardedSend {
+            owner: owner.key,
+            recipient: recipient.key,
+            amount: amount,
+            contact_sent_total: contact.sent_total
+        };
+    }
+
+    // The owner can always take their own money back; the guards exist to
+    // slow down payments to other people, never to trap the owner.
+    instruction withdraw(
+        owner: Mut<Signer>,
+        vault: Mut<PDA<Vault>>[seeds: ["vault", owner.key], has_one: owner],
+        amount: u64
+    ) {
+        require(amount > 0, SlowSendError::InvalidAmount);
+        require(amount <= vault.deposited - vault.sent_total, SlowSendError::InsufficientVault);
+        vault.deposited = vault.deposited - amount;
+        transfer_lamports(vault, owner, amount);
+    }
+}
